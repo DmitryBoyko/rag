@@ -1,0 +1,24 @@
+---
+description: Add concise comments for functions and key logic blocks
+alwaysApply: true
+---
+
+# Function And Key Logic Comments
+
+- Add a short comment above every new or modified function explaining purpose and side effects.
+- Add a short comment before non-trivial logic blocks (branching, data transforms, security checks, fallback paths).
+- Keep comments practical and concise (1-2 lines), focused on why/how, not obvious what.
+- When behavior is safety-critical (auth, validation, sanitization, persistence), explicitly state the safety intent.
+- Do not add noisy comments for trivial assignments or self-explanatory code.
+
+## Examples
+
+```python
+# Build retrieval query with optional memory rewrite for follow-up questions.
+def prepare_query(question: str, history: list[dict]) -> str:
+    ...
+
+# Reject cross-owner access to prevent session IDOR.
+if session.owner_key != owner_key:
+    raise ValueError("Invalid session owner")
+```

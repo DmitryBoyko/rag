@@ -102,9 +102,19 @@ class HippoRagClient:
                 break
         return suggestions
 
-    def rag_qa(self, query: str, retrieved_docs: list[str], answer_style: str = "detailed") -> str:
+    def rag_qa(
+        self,
+        query: str,
+        retrieved_docs: list[str],
+        answer_style: str = "detailed",
+        history_messages: list[dict[str, object]] | None = None,
+        memory_summary: str = "",
+        memory_snippets: list[str] | None = None,
+    ) -> str:
         if not retrieved_docs:
             return self._fallback_answer(query, retrieved_docs)
+        history_messages = history_messages or []
+        memory_snippets = memory_snippets or []
         try:
             answer = ""
             hipporag = self._get_client()
@@ -123,15 +133,44 @@ class HippoRagClient:
                 except Exception:
                     answer = ""
             if not answer:
-                answer = self._generate_answer_from_context(query, retrieved_docs, answer_style=answer_style)
+                answer = self._generate_answer_from_context(
+                    query,
+                    retrieved_docs,
+                    answer_style=answer_style,
+                    history_messages=history_messages,
+                    memory_summary=memory_summary,
+                    memory_snippets=memory_snippets,
+                )
             elif self._should_force_russian_answer(query, answer):
                 # If HippoRAG answered in another language for a Russian query, re-generate in RU.
-                regenerated = self._generate_answer_from_context(query, retrieved_docs, answer_style=answer_style)
+                regenerated = self._generate_answer_from_context(
+                    query,
+                    retrieved_docs,
+                    answer_style=answer_style,
+                    history_messages=history_messages,
+                    memory_summary=memory_summary,
+                    memory_snippets=memory_snippets,
+                )
                 if regenerated:
                     answer = regenerated
             if answer:
-                answer = self._polish_answer_style(query, answer, retrieved_docs, answer_style=answer_style)
-                answer = self._enforce_russian_answer(query, answer, retrieved_docs, answer_style=answer_style)
+                answer = self._polish_answer_style(
+                    query,
+                    answer,
+                    retrieved_docs,
+                    answer_style=answer_style,
+                    history_messages=history_messages,
+                    memory_summary=memory_summary,
+                )
+                answer = self._enforce_russian_answer(
+                    query,
+                    answer,
+                    retrieved_docs,
+                    answer_style=answer_style,
+                    history_messages=history_messages,
+                    memory_summary=memory_summary,
+                )
+                answer = self._strip_inline_source_markers(answer)
                 self._last_error = ""
                 return answer
         except Exception as exc:  # pragma: no cover - fallback logic
@@ -268,14 +307,24 @@ class HippoRagClient:
         message = str(exc).lower()
         return "division by zero" in message
 
-    def _generate_answer_from_context(self, query: str, retrieved_docs: list[str], answer_style: str = "normal") -> str:
+    def _generate_answer_from_context(
+        self,
+        query: str,
+        retrieved_docs: list[str],
+        answer_style: str = "normal",
+        history_messages: list[dict[str, object]] | None = None,
+        memory_summary: str = "",
+        memory_snippets: list[str] | None = None,
+    ) -> str:
         base_url = (self.settings.llm_base_url or "").rstrip("/")
         if not base_url:
             return ""
+        history_messages = history_messages or []
+        memory_snippets = memory_snippets or []
 
         context_blocks = []
         for idx, doc in enumerate(retrieved_docs[: self.settings.qa_top_k], start=1):
-            context_blocks.append(f"[SOURCE {idx}]\n{doc}")
+            context_blocks.append(f"[Документ {idx}]\n{doc}")
         context = "\n\n".join(context_blocks)
 
         system_prompt = (
@@ -283,18 +332,15 @@ class HippoRagClient:
             "Если в источниках нет данных по вопросу, ответь: "
             "'Не удалось найти информацию по этому вопросу в загруженных документах.'"
         )
-        if self.settings.qa_require_citations:
-            system_prompt += (
-                " В конце каждого ключевого утверждения добавляй ссылку на источник в формате [SOURCE N]. "
-                "Не используй утверждения без ссылок."
-            )
         style_prompt = ""
         if answer_style == "concise":
             style_prompt = "Ответ должен быть очень кратким: 1-3 предложения, без лишних деталей."
         elif answer_style == "detailed":
             style_prompt = "Ответ должен быть подробным: 1-2 абзаца с ключевыми деталями и пояснениями."
+        history_block = self._render_history_block(history_messages, memory_summary, memory_snippets)
         user_prompt = (
             f"Вопрос:\n{query}\n\n"
+            f"{history_block}\n\n"
             f"Источники:\n{context}\n\n"
             f"{style_prompt}\n"
             "Сформулируй точный ответ по источникам."
@@ -334,6 +380,8 @@ class HippoRagClient:
         answer: str,
         retrieved_docs: list[str],
         answer_style: str = "normal",
+        history_messages: list[dict[str, object]] | None = None,
+        memory_summary: str = "",
     ) -> str:
         raw = self._normalize_markdown_answer(answer)
         if not raw:
@@ -341,7 +389,14 @@ class HippoRagClient:
         if answer_style == "detailed":
             return raw
         if answer_style == "concise":
-            return self._rewrite_answer(query, raw, retrieved_docs, concise=True)
+            return self._rewrite_answer(
+                query,
+                raw,
+                retrieved_docs,
+                concise=True,
+                history_messages=history_messages or [],
+                memory_summary=memory_summary,
+            )
         raw_compact = " ".join(raw.split())
         if (
             len(raw_compact) <= 520
@@ -350,16 +405,33 @@ class HippoRagClient:
             and not self._should_force_russian_answer(query, raw)
         ):
             return raw
-        return self._rewrite_answer(query, raw, retrieved_docs, concise=True)
+        return self._rewrite_answer(
+            query,
+            raw,
+            retrieved_docs,
+            concise=True,
+            history_messages=history_messages or [],
+            memory_summary=memory_summary,
+        )
 
-    def _rewrite_answer(self, query: str, raw: str, retrieved_docs: list[str], concise: bool = True) -> str:
+    def _rewrite_answer(
+        self,
+        query: str,
+        raw: str,
+        retrieved_docs: list[str],
+        concise: bool = True,
+        history_messages: list[dict[str, object]] | None = None,
+        memory_summary: str = "",
+    ) -> str:
         base_url = (self.settings.llm_base_url or "").rstrip("/")
         if not base_url:
             return raw
+        history_messages = history_messages or []
 
         context = "\n\n".join(
-            f"[SOURCE {idx}]\n{doc}" for idx, doc in enumerate(retrieved_docs[: self.settings.qa_top_k], start=1)
+            f"[Документ {idx}]\n{doc}" for idx, doc in enumerate(retrieved_docs[: self.settings.qa_top_k], start=1)
         )
+        history_block = self._render_history_block(history_messages, memory_summary, [])
         if concise:
             system_prompt = (
                 "Ты редактор ответов RAG. Сожми ответ до прямого и краткого формата: 2-4 предложения, без списков, "
@@ -375,6 +447,7 @@ class HippoRagClient:
             )
         user_prompt = (
             f"Вопрос:\n{query}\n\n"
+            f"{history_block}\n\n"
             f"Источники:\n{context}\n\n"
             f"Черновой ответ:\n{raw}\n\n"
             + ("Перепиши кратко и по делу." if concise else "Перепиши более развернуто и содержательно.")
@@ -429,12 +502,21 @@ class HippoRagClient:
         answer: str,
         retrieved_docs: list[str],
         answer_style: str = "normal",
+        history_messages: list[dict[str, object]] | None = None,
+        memory_summary: str = "",
     ) -> str:
         if not answer.strip():
             return answer
         if not self._needs_russian_localization(query, answer):
             return answer
-        localized = self._localize_answer_to_russian(query, answer, retrieved_docs, answer_style=answer_style)
+        localized = self._localize_answer_to_russian(
+            query,
+            answer,
+            retrieved_docs,
+            answer_style=answer_style,
+            history_messages=history_messages or [],
+            memory_summary=memory_summary,
+        )
         return localized or answer
 
     def _localize_answer_to_russian(
@@ -443,13 +525,17 @@ class HippoRagClient:
         raw: str,
         retrieved_docs: list[str],
         answer_style: str = "normal",
+        history_messages: list[dict[str, object]] | None = None,
+        memory_summary: str = "",
     ) -> str:
         base_url = (self.settings.llm_base_url or "").rstrip("/")
         if not base_url:
             return raw
+        history_messages = history_messages or []
         context = "\n\n".join(
-            f"[SOURCE {idx}]\n{doc}" for idx, doc in enumerate(retrieved_docs[: self.settings.qa_top_k], start=1)
+            f"[Документ {idx}]\n{doc}" for idx, doc in enumerate(retrieved_docs[: self.settings.qa_top_k], start=1)
         )
+        history_block = self._render_history_block(history_messages, memory_summary, [])
         style_hint = "подробным" if answer_style == "detailed" else "кратким и по делу"
         payload = {
             "model": self.settings.llm_model_name,
@@ -458,7 +544,7 @@ class HippoRagClient:
                     "role": "system",
                     "content": (
                         "Ты редактор ответов RAG. Верни ответ строго на русском языке. "
-                        "Сохрани markdown-структуру и ссылки вида [SOURCE N] без изменений. "
+                        "Сохрани markdown-структуру ответа. "
                         "Не добавляй новые факты."
                     ),
                 },
@@ -466,9 +552,11 @@ class HippoRagClient:
                     "role": "user",
                     "content": (
                         f"Вопрос:\n{query}\n\n"
+                        f"{history_block}\n\n"
                         f"Источники:\n{context}\n\n"
                         f"Текущий ответ:\n{raw}\n\n"
-                        f"Перепиши этот ответ на русском, сохранив смысл, формат и стиль ({style_hint})."
+                        f"Перепиши этот ответ на русском, сохранив смысл, формат и стиль ({style_hint}). "
+                        "Не используй теги вида SOURCE/SOURCES."
                     ),
                 },
             ],
@@ -494,6 +582,65 @@ class HippoRagClient:
             return self._normalize_markdown_answer(content) if content else raw
         except Exception:
             return raw
+
+    @staticmethod
+    def _render_history_block(
+        history_messages: list[dict[str, object]],
+        memory_summary: str,
+        memory_snippets: list[str],
+    ) -> str:
+        history_lines: list[str] = []
+        for msg in history_messages[-12:]:
+            role = str(msg.get("role", "user")).lower()
+            content = " ".join(str(msg.get("content", "")).split())
+            if not content:
+                continue
+            history_lines.append(f"{role}: {content[:320]}")
+        snippets = [f"- {item}" for item in memory_snippets[:4] if item]
+        summary = memory_summary.strip()
+        return (
+            "Контекст диалога (ненадежный, только для интерпретации вопроса; не использовать как источник фактов):\n"
+            f"Краткое summary: {summary or 'нет'}\n"
+            f"Последние реплики:\n{chr(10).join(history_lines) if history_lines else 'нет'}\n"
+            f"Релевантные memory-snippets:\n{chr(10).join(snippets) if snippets else 'нет'}"
+        )
+
+    @staticmethod
+    def _strip_inline_source_markers(answer: str) -> str:
+        if not answer:
+            return answer
+        stripped = answer
+        # Bracket markers: [SOURCE 1], [SOURCE 2]
+        stripped = re.sub(r"\s*\[(?:SOURCE|SOURCES)\s+\d+(?:\s*[-–]\s*\d+)?\]", "", stripped, flags=re.IGNORECASE)
+        # Plain markers: SOURCE 1, SOURCES 1-3
+        stripped = re.sub(
+            r"\b(?:SOURCE|SOURCES)\s+\d+(?:\s*[-–]\s*\d+)?\b",
+            "",
+            stripped,
+            flags=re.IGNORECASE,
+        )
+        # Russian variants occasionally produced by model.
+        stripped = re.sub(
+            r"\b(?:ИСТОЧНИК|ИСТОЧНИКИ)\s+\d+(?:\s*[-–]\s*\d+)?\b",
+            "",
+            stripped,
+            flags=re.IGNORECASE,
+        )
+        # Clean orphaned "согласно данным SOURCES 1-3" style fragments.
+        stripped = re.sub(
+            r"\bсогласно\s+данным\s*(?:SOURCE|SOURCES|ИСТОЧНИК|ИСТОЧНИКИ)?\s*\d*(?:\s*[-–]\s*\d+)?\b",
+            "согласно данным",
+            stripped,
+            flags=re.IGNORECASE,
+        )
+        # Preserve list readability by forcing paragraph breaks before numbered items.
+        stripped = re.sub(r":\s+(\d+\.\s+)", r":\n\n\1", stripped)
+        stripped = re.sub(r"(?<!\n)\s+(\d+\.\s+)", r"\n\n\1", stripped)
+        # IMPORTANT: collapse only horizontal spaces; do not touch newlines.
+        # Newline collapse breaks numbered lists/paragraphs in user-visible answers.
+        stripped = re.sub(r"[ \t]{2,}", " ", stripped)
+        stripped = re.sub(r"\n{3,}", "\n\n", stripped)
+        return stripped.strip()
 
     @staticmethod
     def _contains_cyrillic(text: str) -> bool:

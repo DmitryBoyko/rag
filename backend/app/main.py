@@ -8,7 +8,7 @@ import urllib.error
 import urllib.request
 from uuid import uuid4
 
-from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, UploadFile
 from pydantic import BaseModel, Field
 from sqlalchemy import text
 from sqlalchemy.orm import Session
@@ -16,6 +16,8 @@ from sqlalchemy.orm import Session
 from app.core.config import get_settings
 from app.core.security import require_api_key
 from app.db import Base, engine, get_db
+from app import models as _models  # noqa: F401  # Ensure metadata includes all ORM models.
+from app.services.chat_memory import ChatMemoryService
 from app.services.document_store import DocumentStore
 from app.services.hipporag_client import HippoRagClient
 from app.services.object_storage import ObjectStorage
@@ -29,6 +31,7 @@ logger = logging.getLogger(__name__)
 uploads_dir = Path(settings.uploads_dir)
 hipporag_client = HippoRagClient(settings=settings)
 object_storage = ObjectStorage(settings=settings)
+chat_memory = ChatMemoryService(settings=settings)
 
 
 class ChatAskRequest(BaseModel):
@@ -36,6 +39,8 @@ class ChatAskRequest(BaseModel):
     include_diagnostics: bool = False
     answer_style: str = "detailed"
     use_web_search: bool = True
+    session_id: str | None = None
+    use_memory: bool | None = None
 
 
 class ChatAskResponse(BaseModel):
@@ -43,7 +48,20 @@ class ChatAskResponse(BaseModel):
     source_documents: list[str]
     mode: str
     related_topics: list[str] = []
+    session_id: str | None = None
     diagnostics: dict[str, object] | None = None
+
+
+class ChatMemoryViewResponse(BaseModel):
+    session_id: str
+    messages: list[dict[str, object]]
+    summary: str
+
+
+class ExportTokenResponse(BaseModel):
+    session_id: str
+    token: str
+    expires_in_sec: int
 
 
 def _doc_fingerprint(text: str) -> str:
@@ -72,6 +90,19 @@ def _looks_like_fallback_answer(answer: str) -> bool:
 
 def _answer_has_citations(answer: str) -> bool:
     return bool((answer or "").strip()) and bool(re.search(r"\[SOURCE\s+\d+\]", answer, flags=re.IGNORECASE))
+
+
+def _safe_memory_session(payload: ChatAskRequest, owner_key: str) -> tuple[bool, str | None]:
+    if not settings.memory_feature_enabled:
+        return False, None
+    requested = payload.use_memory
+    use_memory = requested if requested is not None else settings.memory_default_enabled
+    if not use_memory:
+        return False, None
+    session_id = chat_memory.normalize_session_id(payload.session_id)
+    if len(session_id) > 64:
+        session_id = session_id[:64]
+    return True, session_id
 
 
 def _rehydrate_index_from_storage(db: Session, *, force: bool = False) -> int:
@@ -218,8 +249,14 @@ def reindex_documents(db: Session = Depends(get_db)) -> dict[str, object]:
 
 
 @app.post("/chat/ask", dependencies=[Depends(require_api_key)], response_model=ChatAskResponse)
-def chat_ask(payload: ChatAskRequest, db: Session = Depends(get_db)) -> ChatAskResponse:
+def chat_ask(
+    payload: ChatAskRequest,
+    db: Session = Depends(get_db),
+    x_api_key: str | None = Header(default=None),
+) -> ChatAskResponse:
     request_started = time.perf_counter()
+    owner_key = chat_memory.hash_owner(x_api_key or "")
+    use_memory, session_id = _safe_memory_session(payload, owner_key)
     document_store = DocumentStore(db)
     docs = document_store.list_documents()
     if not docs:
@@ -227,15 +264,33 @@ def chat_ask(payload: ChatAskRequest, db: Session = Depends(get_db)) -> ChatAskR
             answer="No documents uploaded yet. Upload .txt or .md files to start querying.",
             source_documents=[],
             mode="mock",
+            session_id=session_id,
         )
 
     # Keep a runtime safeguard in case startup rehydration was skipped/failed.
     _rehydrate_index_from_storage(db)
 
     answer_style = payload.answer_style if payload.answer_style in {"normal", "concise", "detailed"} else "detailed"
+    history_payload = None
+    retrieval_query = payload.question
+    memory_error = ""
+    if use_memory and session_id:
+        try:
+            history_payload = chat_memory.get_history(
+                db,
+                session_id=session_id,
+                owner_key=owner_key,
+                question=payload.question,
+                answer_style=answer_style,
+            )
+            if settings.memory_query_rewrite_enabled:
+                retrieval_query = chat_memory.rewrite_query(history_payload.messages, payload.question)
+        except Exception as exc:
+            memory_error = str(exc)
+            use_memory = False
 
     local_started = time.perf_counter()
-    retrieved = hipporag_client.retrieve(payload.question)
+    retrieved = hipporag_client.retrieve(retrieval_query)
     local_elapsed_ms = round((time.perf_counter() - local_started) * 1000, 2)
 
     web_docs = []
@@ -250,7 +305,7 @@ def chat_ask(payload: ChatAskRequest, db: Session = Depends(get_db)) -> ChatAskR
     do_web = settings.web_enrichment_enabled and payload.use_web_search
     if do_web:
         try:
-            web_docs, web_trace = web_retriever_with_trace(payload.question, settings)
+            web_docs, web_trace = web_retriever_with_trace(retrieval_query, settings)
         except Exception as exc:  # pragma: no cover - network/provider instability
             web_error = str(exc)
             logger.warning("Web enrichment failed, using local docs only: %s", exc)
@@ -275,13 +330,57 @@ def chat_ask(payload: ChatAskRequest, db: Session = Depends(get_db)) -> ChatAskR
     merge_elapsed_ms = round((time.perf_counter() - merge_started) * 1000, 2)
 
     qa_started = time.perf_counter()
-    answer = hipporag_client.rag_qa(payload.question, combined_docs, answer_style=answer_style)
+    answer = hipporag_client.rag_qa(
+        payload.question,
+        combined_docs,
+        answer_style=answer_style,
+        history_messages=(history_payload.messages if history_payload else []),
+        memory_summary=(history_payload.summary if history_payload else ""),
+        memory_snippets=(history_payload.semantic_snippets if history_payload else []),
+    )
     qa_elapsed_ms = round((time.perf_counter() - qa_started) * 1000, 2)
 
     mode = "indexed" if hipporag_client.has_index else "fallback"
     related_topics = hipporag_client.suggest_related_topics(payload.question) if not combined_docs else []
+    if use_memory and session_id:
+        try:
+            chat_memory.append_message(
+                db,
+                session_id=session_id,
+                owner_key=owner_key,
+                role="user",
+                content=payload.question,
+                meta={"answer_style": answer_style, "use_web_search": payload.use_web_search},
+                answer_style=answer_style,
+            )
+            chat_memory.append_message(
+                db,
+                session_id=session_id,
+                owner_key=owner_key,
+                role="assistant",
+                content=answer,
+                meta={
+                    "mode": mode,
+                    "sources": combined_docs[: min(5, len(combined_docs))],
+                    "web_used": do_web,
+                },
+                answer_style=answer_style,
+            )
+        except Exception as exc:
+            memory_error = str(exc)
+
     diagnostics = None
     if payload.include_diagnostics:
+        memory_summary_text = history_payload.summary if history_payload else ""
+        memory_history_chars = sum(len(item.get("content", "")) for item in (history_payload.messages if history_payload else []))
+        memory_snippet_chars = sum(len(item) for item in (history_payload.semantic_snippets if history_payload else []))
+        memory_tokens_est = (memory_history_chars + len(memory_summary_text) + memory_snippet_chars) // 4
+        session_duration_sec = 0.0
+        if history_payload and history_payload.session_started_at:
+            session_duration_sec = max(
+                0.0,
+                round((datetime.now(timezone.utc) - history_payload.session_started_at).total_seconds(), 2),
+            )
         combined_fingerprints = {_doc_fingerprint(doc) for doc in combined_docs}
         local_fingerprints = {_doc_fingerprint(doc) for doc in retrieved}
         web_candidates = [doc.to_context() for doc in web_docs]
@@ -289,9 +388,26 @@ def chat_ask(payload: ChatAskRequest, db: Session = Depends(get_db)) -> ChatAskR
         diagnostics = {
             "diagnostics_version": "1.2",
             "question": payload.question,
+            "retrieval_query": retrieval_query,
             "web_enrichment_enabled": settings.web_enrichment_enabled,
             "web_search_used": do_web,
             "use_web_search_requested": payload.use_web_search,
+            "memory": {
+                "enabled": use_memory,
+                "requested": payload.use_memory,
+                "session_id": session_id,
+                "history_messages_used": len(history_payload.messages if history_payload else []),
+                "semantic_snippets_used": len(history_payload.semantic_snippets if history_payload else []),
+                "summary_used": bool((history_payload.summary if history_payload else "").strip()),
+                "turn_count": history_payload.turn_count if history_payload else 0,
+                "history_tokens_in_prompt_est": memory_tokens_est,
+                "session_duration_sec": session_duration_sec,
+                "trim_policy": {
+                    "max_messages": settings.memory_history_last_k,
+                    "max_chars": settings.memory_history_max_chars,
+                },
+                "error": memory_error,
+            },
             "timings_ms": {
                 "local_retrieve": local_elapsed_ms,
                 "web_retrieve": web_elapsed_ms,
@@ -365,5 +481,81 @@ def chat_ask(payload: ChatAskRequest, db: Session = Depends(get_db)) -> ChatAskR
         source_documents=combined_docs,
         mode=mode,
         related_topics=related_topics,
+        session_id=session_id,
         diagnostics=diagnostics,
     )
+
+
+@app.get("/memory/{session_id}", dependencies=[Depends(require_api_key)], response_model=ChatMemoryViewResponse)
+def view_memory(
+    session_id: str,
+    db: Session = Depends(get_db),
+    x_api_key: str | None = Header(default=None),
+) -> ChatMemoryViewResponse:
+    owner_key = chat_memory.hash_owner(x_api_key or "")
+    safe_session_id = chat_memory.normalize_session_id(session_id)
+    session = chat_memory.get_or_create_session(db, safe_session_id, owner_key)
+    messages = chat_memory.list_session_messages(db, session_id=safe_session_id, owner_key=owner_key, limit=200)
+    return ChatMemoryViewResponse(session_id=safe_session_id, messages=messages, summary=session.summary or "")
+
+
+@app.delete("/memory/{session_id}", dependencies=[Depends(require_api_key)])
+def forget_memory_session(
+    session_id: str,
+    db: Session = Depends(get_db),
+    x_api_key: str | None = Header(default=None),
+) -> dict[str, object]:
+    owner_key = chat_memory.hash_owner(x_api_key or "")
+    safe_session_id = chat_memory.normalize_session_id(session_id)
+    deleted = chat_memory.forget_session(db, session_id=safe_session_id, owner_key=owner_key)
+    return {"ok": True, "session_id": safe_session_id, "deleted_messages": deleted}
+
+
+@app.post("/memory/{session_id}/forget-last-turn", dependencies=[Depends(require_api_key)])
+def forget_last_turn(
+    session_id: str,
+    db: Session = Depends(get_db),
+    x_api_key: str | None = Header(default=None),
+) -> dict[str, object]:
+    owner_key = chat_memory.hash_owner(x_api_key or "")
+    safe_session_id = chat_memory.normalize_session_id(session_id)
+    deleted = chat_memory.forget_last_turn(db, session_id=safe_session_id, owner_key=owner_key)
+    return {"ok": True, "session_id": safe_session_id, "deleted_messages": deleted}
+
+
+@app.post("/memory/{session_id}/export-token", dependencies=[Depends(require_api_key)], response_model=ExportTokenResponse)
+def create_export_token(
+    session_id: str,
+    db: Session = Depends(get_db),
+    x_api_key: str | None = Header(default=None),
+) -> ExportTokenResponse:
+    owner_key = chat_memory.hash_owner(x_api_key or "")
+    safe_session_id = chat_memory.normalize_session_id(session_id)
+    chat_memory.get_or_create_session(db, safe_session_id, owner_key)
+    token = chat_memory.create_export_token(session_id=safe_session_id, owner_key=owner_key)
+    return ExportTokenResponse(
+        session_id=safe_session_id,
+        token=token,
+        expires_in_sec=max(60, settings.memory_export_token_ttl_sec),
+    )
+
+
+@app.get("/memory/{session_id}/export", dependencies=[Depends(require_api_key)])
+def export_memory(
+    session_id: str,
+    token: str = Query(default=""),
+    db: Session = Depends(get_db),
+    x_api_key: str | None = Header(default=None),
+) -> dict[str, object]:
+    owner_key = chat_memory.hash_owner(x_api_key or "")
+    safe_session_id = chat_memory.normalize_session_id(session_id)
+    if not chat_memory.validate_export_token(session_id=safe_session_id, owner_key=owner_key, token=token):
+        raise HTTPException(status_code=403, detail="Invalid or expired export token")
+    session = chat_memory.get_or_create_session(db, safe_session_id, owner_key)
+    messages = chat_memory.list_session_messages(db, session_id=safe_session_id, owner_key=owner_key, limit=500)
+    return {
+        "session_id": safe_session_id,
+        "summary": session.summary or "",
+        "messages": messages,
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+    }

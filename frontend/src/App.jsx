@@ -7,6 +7,8 @@ import "katex/dist/katex.min.css";
 
 const apiBaseUrl = (import.meta.env.VITE_API_BASE_URL || "/api").replace(/\/+$/, "");
 const apiKey = import.meta.env.VITE_API_KEY || "dev-key";
+const SESSION_STORAGE_KEY = "hbot_session_id";
+const MEMORY_TOGGLE_KEY = "hbot_use_memory";
 
 function getHeaders(includeJson = true) {
   const headers = {};
@@ -27,6 +29,19 @@ function getAnswerStyleLabel(style) {
   if (style === "concise") return "Кратко";
   if (style === "detailed") return "Подробно";
   return "Обычный";
+}
+
+function getOrCreateSessionId() {
+  const stored = window.localStorage.getItem(SESSION_STORAGE_KEY);
+  if (stored && /^[A-Za-z0-9_-]{16,64}$/.test(stored)) {
+    return stored;
+  }
+  const generated =
+    typeof window.crypto?.randomUUID === "function"
+      ? window.crypto.randomUUID().replace(/-/g, "")
+      : `${Date.now()}_${Math.random().toString(36).slice(2, 14)}`;
+  window.localStorage.setItem(SESSION_STORAGE_KEY, generated);
+  return generated;
 }
 
 const LOADING_STATUS_MESSAGES = [
@@ -79,6 +94,11 @@ export default function App() {
   const [copiedTurnId, setCopiedTurnId] = useState("");
   const [regenerateMode, setRegenerateMode] = useState("detailed");
   const [useWebSearch, setUseWebSearch] = useState(true);
+  const [useMemory, setUseMemory] = useState(() => {
+    const stored = window.localStorage.getItem(MEMORY_TOGGLE_KEY);
+    return stored ? stored === "1" : false;
+  });
+  const [sessionId] = useState(() => getOrCreateSessionId());
   const chatScrollRef = useRef(null);
 
   const canUpload = useMemo(() => files.length > 0 && !isUploading, [files, isUploading]);
@@ -166,6 +186,10 @@ export default function App() {
     return () => window.clearInterval(timer);
   }, [isAsking]);
 
+  useEffect(() => {
+    window.localStorage.setItem(MEMORY_TOGGLE_KEY, useMemory ? "1" : "0");
+  }, [useMemory]);
+
   async function loadDocuments() {
     setIsLoadingDocuments(true);
     setDocumentsError("");
@@ -247,7 +271,12 @@ export default function App() {
   }
 
   async function askQuestion(questionText, options = {}) {
-    const { reuseTurnId, answerStyle = "detailed", useWebSearch: useWebForRequest = true } = options;
+    const {
+      reuseTurnId,
+      answerStyle = "detailed",
+      useWebSearch: useWebForRequest = true,
+      useMemory: useMemoryForRequest = false
+    } = options;
     if (!questionText) {
       return;
     }
@@ -280,7 +309,9 @@ export default function App() {
           question: questionText,
           include_diagnostics: true,
           answer_style: answerStyle,
-          use_web_search: useWebForRequest
+          use_web_search: useWebForRequest,
+          session_id: sessionId,
+          use_memory: useMemoryForRequest
         })
       });
 
@@ -328,7 +359,7 @@ export default function App() {
 
   async function handleAsk(event) {
     event.preventDefault();
-    await askQuestion(question.trim(), { answerStyle: "detailed", useWebSearch });
+    await askQuestion(question.trim(), { answerStyle: "detailed", useWebSearch, useMemory });
   }
 
   async function handleRegenerate() {
@@ -339,7 +370,8 @@ export default function App() {
     await askQuestion(lastTurn.question, {
       reuseTurnId: lastTurn.id,
       answerStyle: regenerateMode,
-      useWebSearch
+      useWebSearch,
+      useMemory
     });
   }
 
@@ -359,7 +391,7 @@ export default function App() {
   async function handleQuestionKeyDown(event) {
     if ((event.ctrlKey || event.metaKey) && event.key === "Enter") {
       event.preventDefault();
-      await askQuestion(question.trim(), { answerStyle: "detailed", useWebSearch });
+      await askQuestion(question.trim(), { answerStyle: "detailed", useWebSearch, useMemory });
       return;
     }
     if (event.key === "ArrowUp" && !question.trim() && chatHistory.length > 0) {
@@ -441,6 +473,15 @@ export default function App() {
                       aria-pressed={useWebSearch}
                     >
                       Поиск в Web
+                    </button>
+                    <button
+                      type="button"
+                      className={`web-toggle${useMemory ? " web-toggle-on" : " web-toggle-off"}`}
+                      onClick={() => setUseMemory((v) => !v)}
+                      disabled={isAsking}
+                      aria-pressed={useMemory}
+                    >
+                      Память
                     </button>
                   </div>
                 )}
@@ -550,6 +591,15 @@ export default function App() {
                         aria-pressed={useWebSearch}
                       >
                         Поиск в Web
+                      </button>
+                      <button
+                        type="button"
+                        className={`web-toggle${useMemory ? " web-toggle-on" : " web-toggle-off"}`}
+                        onClick={() => setUseMemory((v) => !v)}
+                        disabled={isAsking}
+                        aria-pressed={useMemory}
+                      >
+                        Память
                       </button>
                     </div>
                   )}

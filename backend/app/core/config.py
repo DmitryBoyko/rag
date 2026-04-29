@@ -67,6 +67,20 @@ class Settings(BaseSettings):
     web_distill_top_n: int = Field(default=2, alias="WEB_DISTILL_TOP_N")
     web_distill_input_max_chars: int = Field(default=6000, alias="WEB_DISTILL_INPUT_MAX_CHARS")
     qa_require_citations: bool = Field(default=True, alias="QA_REQUIRE_CITATIONS")
+    memory_feature_enabled: bool = Field(default=True, alias="MEMORY_FEATURE_ENABLED")
+    memory_default_enabled: bool = Field(default=False, alias="MEMORY_DEFAULT_ENABLED")
+    memory_history_last_k: int = Field(default=12, alias="MEMORY_HISTORY_LAST_K")
+    memory_history_max_chars: int = Field(default=4000, alias="MEMORY_HISTORY_MAX_CHARS")
+    memory_summary_max_chars: int = Field(default=1200, alias="MEMORY_SUMMARY_MAX_CHARS")
+    memory_summarize_after_messages: int = Field(default=24, alias="MEMORY_SUMMARIZE_AFTER_MESSAGES")
+    memory_summarize_after_chars: int = Field(default=9000, alias="MEMORY_SUMMARIZE_AFTER_CHARS")
+    memory_retention_days: int = Field(default=30, alias="MEMORY_RETENTION_DAYS")
+    memory_session_max_messages: int = Field(default=300, alias="MEMORY_SESSION_MAX_MESSAGES")
+    memory_write_rate_limit_per_minute: int = Field(default=80, alias="MEMORY_WRITE_RATE_LIMIT_PER_MINUTE")
+    memory_read_rate_limit_per_minute: int = Field(default=120, alias="MEMORY_READ_RATE_LIMIT_PER_MINUTE")
+    memory_query_rewrite_enabled: bool = Field(default=False, alias="MEMORY_QUERY_REWRITE_ENABLED")
+    memory_semantic_top_k: int = Field(default=3, alias="MEMORY_SEMANTIC_TOP_K")
+    memory_export_token_ttl_sec: int = Field(default=300, alias="MEMORY_EXPORT_TOKEN_TTL_SEC")
 
 
 @lru_cache
