@@ -1,0 +1,61 @@
+# OS / editor
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Environment / secrets
+.env
+.env.*
+!.env.example
+!.env.*.example
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyd
+*.pyo
+*.so
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+htmlcov/
+.venv/
+venv/
+env/
+pip-wheel-metadata/
+
+# Node / frontend
+node_modules/
+frontend/dist/
+*.tsbuildinfo
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+pnpm-debug.log*
+
+# Docker / build cache
+.docker/buildx-cache/
+
+# Local datasets / model artifacts
+backend/data/
+!backend/data/.gitkeep
+!backend/data/**/.gitkeep
+
+# Sample projects: ignore generated artifacts only
+samples/**/node_modules/
+samples/**/dist/
+samples/**/build/
+samples/**/.next/
+samples/**/__pycache__/
+samples/**/.pytest_cache/
+samples/**/.venv/
+
+# Runtime artifacts
+*.log
+tmp/
+temp/

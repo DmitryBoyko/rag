@@ -1,0 +1,25 @@
+---
+description: Restart stack components after code changes
+alwaysApply: true
+---
+
+# Stack Restart Policy
+
+After making code or config changes that affect runtime behavior, the agent must restart relevant Docker Compose services and verify health before finishing.
+
+## When restart is required
+
+- Backend changes (`backend/**`, `.env`, `docker-compose.yml`): restart `api` and `worker`.
+- Frontend changes (`frontend/**`, `infra/nginx/**`): restart `frontend` and `gateway`.
+- Shared infra/dependency changes (`Dockerfile`, `requirements.txt`, compose profiles): restart all impacted services in the active profile.
+
+## Required verification
+
+- Check container status with `docker ps`.
+- Verify gateway/backend endpoint health (`/api/health` and `/healthz` with API key).
+- If a restart/build fails, report the exact error cause and do at least one corrective follow-up action.
+
+## Notes
+
+- Prefer targeted restarts over full stack restarts when safe.
+- If services are already healthy and unchanged, avoid redundant restarts.

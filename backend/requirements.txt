@@ -1,0 +1,17 @@
+fastapi
+uvicorn[standard]
+python-multipart
+pydantic-settings
+httpx
+hipporag
+pytest
+sqlalchemy
+psycopg2-binary
+boto3
+alembic
+pgvector
+qdrant-client
+duckduckgo-search
+ddgs
+langchain
+langchain-community

@@ -1,0 +1,11 @@
+---
+description: Use HF mirror when huggingface.co is unreachable
+alwaysApply: true
+---
+
+# Hugging Face Mirror Fallback
+
+- If access to `https://huggingface.co` is slow, blocked, or failing, use `https://hf-mirror.com`.
+- For model browsing, prefer `https://hf-mirror.com/models` as the mirror equivalent.
+- When sharing download examples for `huggingface_hub` or `git lfs`, provide mirror-based URLs if primary access is problematic.
+- Keep the original `huggingface.co` URL as the default first choice when it is reachable.

@@ -1,0 +1,42 @@
+name: hbot-vllm
+
+services:
+  vllm:
+    image: vllm/vllm-openai:latest
+    gpus: all
+    restart: unless-stopped
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    command:
+      - "--model"
+      - "${LLM_MODEL_NAME:-Qwen/Qwen2.5-7B-Instruct}"
+      - "--host"
+      - "0.0.0.0"
+      - "--port"
+      - "8000"
+      - "--api-key"
+      - "${LLM_API_KEY:-local}"
+      - "--enforce-eager"
+      - "--gpu-memory-utilization"
+      - "${VLLM_GPU_MEMORY_UTILIZATION:-0.70}"
+      - "--max-model-len"
+      - "${VLLM_MAX_MODEL_LEN:-8192}"
+    ports:
+      - "8101:8000"
+    volumes:
+      - hbot_model_cache:/root/.cache/huggingface
+    environment:
+      - HUGGING_FACE_HUB_TOKEN=${HUGGING_FACE_HUB_TOKEN:-}
+      - HF_ENDPOINT=${HF_ENDPOINT_VLLM:-https://huggingface.co}
+      - HF_HUB_DISABLE_XET=1
+    healthcheck:
+      test: ["CMD-SHELL", "python3 -c \"import urllib.request; urllib.request.urlopen('http://localhost:8000/health')\" || exit 1"]
+      interval: 20s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+
+volumes:
+  hbot_model_cache:
+    external: true

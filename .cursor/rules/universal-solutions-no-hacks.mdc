@@ -1,0 +1,12 @@
+---
+description: Prefer universal solutions over hardcoded hacks
+alwaysApply: true
+---
+
+# Universal Solutions First
+
+- Prefer generalizable algorithms and data-driven heuristics over domain-specific hardcoded keyword lists.
+- Do not add one-off logic tailored to a single user query, customer case, or vocabulary pocket.
+- If a fast fix is necessary, include a clear follow-up that removes the temporary workaround.
+- Validate relevance/ranking improvements with generic tests that assert behavior patterns, not specific websites or niche terms.
+- In explanations and PR notes, explicitly call out why the approach is reusable across domains.
